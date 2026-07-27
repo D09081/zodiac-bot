@@ -10,9 +10,12 @@
 """
 
 import random
+import re
 from dataclasses import dataclass
 
 import httpx
+
+MYMEMORY_MAX_CHARS = 480  # у MyMemory жёсткий лимит 500 символов на запрос, берём с запасом
 
 # Порядок: ключ -> (русское имя, английское имя для API, эмодзи)
 ZODIAC_SIGNS: dict[str, tuple[str, str, str]] = {
@@ -78,20 +81,53 @@ async def _try_aztro(sign_en: str) -> str | None:
         return data.get("description")
 
 
-async def _translate_to_ru(text: str) -> str:
-    """Переводит текст на русский через открытый бесплатный API MyMemory
-    (без ключа, без регистрации). Если перевод недоступен — возвращает
-    исходный текст без изменений."""
+def _split_into_chunks(text: str, max_chars: int = MYMEMORY_MAX_CHARS) -> list[str]:
+    """Режет текст на части не длиннее max_chars, стараясь резать по границе
+    предложений, чтобы не ломать перевод посреди фразы."""
+    sentences = re.split(r"(?<=[.!?])\s+", text.strip())
+    chunks: list[str] = []
+    current = ""
+    for sentence in sentences:
+        candidate = f"{current} {sentence}".strip() if current else sentence
+        if len(candidate) <= max_chars:
+            current = candidate
+        else:
+            if current:
+                chunks.append(current)
+            # если само предложение длиннее лимита — режем его жёстко по символам
+            if len(sentence) > max_chars:
+                for i in range(0, len(sentence), max_chars):
+                    chunks.append(sentence[i : i + max_chars])
+                current = ""
+            else:
+                current = sentence
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+async def _translate_chunk(client: httpx.AsyncClient, text: str) -> str:
     url = "https://api.mymemory.translated.net/get"
     params = {"q": text, "langpair": "en|ru"}
+    resp = await client.get(url, params=params)
+    resp.raise_for_status()
+    data = resp.json()
+    translated = data.get("responseData", {}).get("translatedText")
+    return translated or text
+
+
+async def _translate_to_ru(text: str) -> str:
+    """Переводит текст на русский через открытый бесплатный API MyMemory
+    (без ключа, без регистрации). У MyMemory лимит 500 символов на один
+    запрос, поэтому длинный текст режется на части и переводится по кускам,
+    после чего части склеиваются обратно. Если перевод недоступен —
+    возвращает исходный текст без изменений."""
+    chunks = _split_into_chunks(text)
     async with httpx.AsyncClient(timeout=8.0) as client:
-        resp = await client.get(url, params=params)
-        resp.raise_for_status()
-        data = resp.json()
-        translated = data.get("responseData", {}).get("translatedText")
-        if translated:
-            return translated
-    return text
+        translated_chunks = []
+        for chunk in chunks:
+            translated_chunks.append(await _translate_chunk(client, chunk))
+    return " ".join(translated_chunks)
 
 
 async def get_daily_horoscope(sign_key: str) -> HoroscopeResult:
