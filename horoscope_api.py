@@ -36,6 +36,13 @@ def sign_ru_name(sign_key: str) -> str:
     return f"{emoji} {ru}"
 
 
+# Текст кнопки ("♈ Овен") -> ключ знака ("aries"), для обработки нажатий
+# на кнопки постоянной клавиатуры (ReplyKeyboardMarkup)
+BUTTON_TEXT_TO_KEY: dict[str, str] = {
+    f"{emoji} {ru}": key for key, (ru, _, emoji) in ZODIAC_SIGNS.items()
+}
+
+
 _FALLBACK_PHRASES = [
     "Сегодня хороший день, чтобы довести до конца то, что давно откладывали.",
     "Звёзды советуют прислушаться к интуиции — она сегодня особенно точна.",
@@ -71,17 +78,37 @@ async def _try_aztro(sign_en: str) -> str | None:
         return data.get("description")
 
 
+async def _translate_to_ru(text: str) -> str:
+    """Переводит текст на русский через открытый бесплатный API MyMemory
+    (без ключа, без регистрации). Если перевод недоступен — возвращает
+    исходный текст без изменений."""
+    url = "https://api.mymemory.translated.net/get"
+    params = {"q": text, "langpair": "en|ru"}
+    async with httpx.AsyncClient(timeout=8.0) as client:
+        resp = await client.get(url, params=params)
+        resp.raise_for_status()
+        data = resp.json()
+        translated = data.get("responseData", {}).get("translatedText")
+        if translated:
+            return translated
+    return text
+
+
 async def get_daily_horoscope(sign_key: str) -> HoroscopeResult:
-    """Возвращает гороскоп на сегодня для знака зодиака (текст на английском API переводится не будет,
-    большинство открытых API отдают текст на английском — при необходимости можно прогнать через
-    переводчик; здесь для простоты и надёжности используется собственный резервный текст на русском,
-    если источники недоступны или отдают только английский текст)."""
+    """Возвращает гороскоп на сегодня для знака зодиака, уже переведённый
+    на русский язык. Открытые API гороскопов отдают текст на английском —
+    он переводится через MyMemory. Если источники или перевод недоступны,
+    отдаётся резервный текст, изначально написанный на русском."""
     _, sign_en, _ = ZODIAC_SIGNS[sign_key]
 
     for fetcher in (_try_freehoroscopeapi, _try_aztro):
         try:
             text = await fetcher(sign_en)
             if text:
+                try:
+                    text = await _translate_to_ru(text)
+                except Exception:
+                    pass  # если перевод не удался — отдаём английский текст, не падаем
                 return HoroscopeResult(text=text, source="api")
         except Exception:
             continue

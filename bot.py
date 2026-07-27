@@ -14,19 +14,28 @@
 
 import logging
 import os
+import re
 from datetime import datetime, time as dt_time
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import (
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    KeyboardButton,
+    ReplyKeyboardMarkup,
+    Update,
+)
 from telegram.constants import ParseMode
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
+    MessageHandler,
+    filters,
 )
 
 import database as db
-from horoscope_api import ZODIAC_SIGNS, get_daily_horoscope, sign_ru_name
+from horoscope_api import BUTTON_TEXT_TO_KEY, ZODIAC_SIGNS, get_daily_horoscope, sign_ru_name
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -61,6 +70,20 @@ def main_menu_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(buttons)
 
 
+def signs_reply_keyboard() -> ReplyKeyboardMarkup:
+    """Постоянная клавиатура снизу экрана со всеми знаками зодиака (3 в ряд)."""
+    rows = []
+    row = []
+    for key, (ru, _, emoji) in ZODIAC_SIGNS.items():
+        row.append(KeyboardButton(f"{emoji} {ru}"))
+        if len(row) == 3:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    return ReplyKeyboardMarkup(rows, resize_keyboard=True, one_time_keyboard=False)
+
+
 def time_keyboard() -> InlineKeyboardMarkup:
     hours = [8, 9, 10, 12, 18, 21]
     buttons = [
@@ -85,14 +108,19 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"Выберите действие:"
         )
         await update.message.reply_text(text, reply_markup=main_menu_keyboard())
+        # Клавиатура со знаками остаётся снизу постоянно — можно в любой момент
+        # нажать другой знак, чтобы сразу получить по нему гороскоп
+        await update.message.reply_text(
+            "Также можно выбрать знак кнопкой снизу 👇", reply_markup=signs_reply_keyboard()
+        )
     else:
         text = (
             "Привет! 🌌 Я бот-астролог.\n\n"
             "Я умею присылать ежедневный гороскоп по вашему знаку зодиака "
             "и подписывать вас на регулярную рассылку в удобное время.\n\n"
-            "Для начала выберите свой знак зодиака:"
+            "Выберите свой знак зодиака кнопкой снизу 👇"
         )
-        await update.message.reply_text(text, reply_markup=signs_keyboard())
+        await update.message.reply_text(text, reply_markup=signs_reply_keyboard())
 
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -110,7 +138,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def choose_sign_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "Выберите свой знак зодиака:", reply_markup=signs_keyboard()
+        "Выберите свой знак зодиака кнопкой снизу 👇", reply_markup=signs_reply_keyboard()
     )
 
 
@@ -145,6 +173,18 @@ async def unsubscribe_command(update: Update, context: ContextTypes.DEFAULT_TYPE
     await update.message.reply_text("Вы отписались от ежедневной рассылки. 🔕")
 
 
+# ---------- Нажатие на кнопку знака зодиака (постоянная клавиатура) ----------
+
+async def sign_reply_button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Срабатывает, когда пользователь нажимает кнопку знака зодиака внизу экрана —
+    сразу сохраняет знак и присылает гороскоп на сегодня по этому знаку."""
+    chat_id = update.effective_chat.id
+    sign_key = BUTTON_TEXT_TO_KEY[update.message.text]
+    db.upsert_user(chat_id, update.effective_user.username if update.effective_user else None)
+    db.set_zodiac_sign(chat_id, sign_key)
+    await send_horoscope_text(chat_id, sign_key, context)
+
+
 # ---------- Обработка нажатий на кнопки ----------
 
 async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -175,7 +215,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     elif data == "menu:change_sign":
         await context.bot.send_message(
-            chat_id, "Выберите свой знак зодиака:", reply_markup=signs_keyboard()
+            chat_id, "Выберите свой знак зодиака кнопкой снизу 👇", reply_markup=signs_reply_keyboard()
         )
 
     elif data == "menu:subscribe":
@@ -251,6 +291,10 @@ def main():
     application.add_handler(CommandHandler("subscribe", subscribe_command))
     application.add_handler(CommandHandler("unsubscribe", unsubscribe_command))
     application.add_handler(CallbackQueryHandler(button_handler))
+    signs_pattern = "^(" + "|".join(re.escape(t) for t in BUTTON_TEXT_TO_KEY.keys()) + ")$"
+    application.add_handler(
+        MessageHandler(filters.TEXT & filters.Regex(signs_pattern), sign_reply_button_handler)
+    )
 
     # Проверяем подписки каждую минуту
     application.job_queue.run_repeating(check_subscriptions_job, interval=60, first=5)
