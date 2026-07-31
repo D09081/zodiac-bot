@@ -62,8 +62,8 @@ class HoroscopeResult:
     source: str  # "api" или "fallback"
 
 
-async def _try_freehoroscopeapi(sign_en: str) -> str | None:
-    url = f"https://freehoroscopeapi.com/api/v1/get-horoscope/daily?sign={sign_en}"
+async def _try_freehoroscopeapi(sign_en: str, period: str = "daily") -> str | None:
+    url = f"https://freehoroscopeapi.com/api/v1/get-horoscope/{period}?sign={sign_en}"
     async with httpx.AsyncClient(timeout=8.0) as client:
         resp = await client.get(url)
         resp.raise_for_status()
@@ -130,16 +130,23 @@ async def _translate_to_ru(text: str) -> str:
     return " ".join(translated_chunks)
 
 
-async def get_daily_horoscope(sign_key: str) -> HoroscopeResult:
-    """Возвращает гороскоп на сегодня для знака зодиака, уже переведённый
-    на русский язык. Открытые API гороскопов отдают текст на английском —
-    он переводится через MyMemory. Если источники или перевод недоступны,
-    отдаётся резервный текст, изначально написанный на русском."""
+PERIOD_RU = {"daily": "сегодня", "weekly": "эту неделю", "monthly": "этот месяц"}
+
+
+async def get_horoscope(sign_key: str, period: str = "daily") -> HoroscopeResult:
+    """Возвращает гороскоп на день/неделю/месяц для знака зодиака, уже
+    переведённый на русский язык. На daily-период есть резервный источник
+    (aztro), у weekly/monthly резерв — только локальный текст-заглушка,
+    так как aztro периодов не поддерживает."""
     _, sign_en, _ = ZODIAC_SIGNS[sign_key]
 
-    for fetcher in (_try_freehoroscopeapi, _try_aztro):
+    fetchers = [lambda: _try_freehoroscopeapi(sign_en, period)]
+    if period == "daily":
+        fetchers.append(lambda: _try_aztro(sign_en))
+
+    for fetcher in fetchers:
         try:
-            text = await fetcher(sign_en)
+            text = await fetcher()
             if text:
                 try:
                     text = await _translate_to_ru(text)
@@ -152,3 +159,8 @@ async def get_daily_horoscope(sign_key: str) -> HoroscopeResult:
     # Резервный вариант — короткий, но осмысленный текст на русском
     phrase = random.choice(_FALLBACK_PHRASES)
     return HoroscopeResult(text=phrase, source="fallback")
+
+
+async def get_daily_horoscope(sign_key: str) -> HoroscopeResult:
+    """Совместимость со старым названием — гороскоп на сегодня."""
+    return await get_horoscope(sign_key, "daily")
