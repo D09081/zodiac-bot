@@ -2,7 +2,8 @@
 Телеграм-бот «Гороскоп и Астрология».
 
 Функции:
-- выбор знака зодиака;
+- единое инлайн-меню: выбор знака зодиака + все действия в одном месте
+  (без отдельной клавиатуры под полем ввода);
 - гороскоп на сегодня / неделю / месяц;
 - упрощённая натальная карта (Солнце, Луна, Асцендент);
 - совместимость знаков, фаза Луны, карта Таро дня, факты об астрологии;
@@ -17,19 +18,13 @@
 
 import logging
 import os
-import re
 from datetime import datetime
 
-from telegram import (
-    InlineKeyboardButton,
-    InlineKeyboardMarkup,
-    KeyboardButton,
-    ReplyKeyboardMarkup,
-    Update,
-)
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputFile, ReplyKeyboardRemove, Update
 from telegram.constants import ParseMode
 from telegram.ext import (
     Application,
+    ApplicationHandlerStop,
     CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
@@ -42,7 +37,7 @@ import admin
 import content
 import database as db
 import natal
-from horoscope_api import BUTTON_TEXT_TO_KEY, PERIOD_RU, ZODIAC_SIGNS, get_horoscope, sign_ru_name
+from horoscope_api import PERIOD_RU, ZODIAC_SIGNS, get_horoscope, sign_ru_name
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -54,66 +49,53 @@ BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 
 NATAL_DATETIME, NATAL_CITY, NATAL_TZ = range(3)
 
-# ---------- Клавиатуры ----------
-
-def signs_keyboard(prefix: str = "sign") -> InlineKeyboardMarkup:
-    buttons = []
-    row = []
-    for key, (ru, _, emoji) in ZODIAC_SIGNS.items():
-        row.append(InlineKeyboardButton(f"{emoji} {ru}", callback_data=f"{prefix}:{key}"))
-        if len(row) == 3:
-            buttons.append(row)
-            row = []
-    if row:
-        buttons.append(row)
-    return InlineKeyboardMarkup(buttons)
-
+# ---------- Единое меню ----------
 
 def main_menu_keyboard() -> InlineKeyboardMarkup:
-    buttons = [
-        [InlineKeyboardButton("🔮 Гороскоп на сегодня", callback_data="menu:today")],
-        [
-            InlineKeyboardButton("📅 На неделю", callback_data="menu:weekly"),
-            InlineKeyboardButton("🗓 На месяц", callback_data="menu:monthly"),
-        ],
-        [InlineKeyboardButton("🌌 Натальная карта", callback_data="menu:natal_start")],
-        [
-            InlineKeyboardButton("🌙 Луна сегодня", callback_data="menu:moon"),
-            InlineKeyboardButton("🃏 Таро дня", callback_data="menu:tarot"),
-        ],
-        [
-            InlineKeyboardButton("👫 Совместимость", callback_data="menu:compat_start"),
-            InlineKeyboardButton("✨ Факт", callback_data="menu:fact"),
-        ],
-        [InlineKeyboardButton("♻️ Сменить знак зодиака", callback_data="menu:change_sign")],
-        [
-            InlineKeyboardButton("🔔 Подписаться", callback_data="menu:subscribe"),
-            InlineKeyboardButton("🔕 Отписаться", callback_data="menu:unsubscribe"),
-        ],
-    ]
-    return InlineKeyboardMarkup(buttons)
+    """Одно инлайн-меню на всё: выбор знака зодиака и все действия бота.
+    Никакой отдельной клавиатуры под полем ввода — только эти кнопки."""
+    rows: list[list[InlineKeyboardButton]] = []
 
-
-def signs_reply_keyboard() -> ReplyKeyboardMarkup:
-    """Постоянная клавиатура снизу экрана со всеми знаками зодиака (3 в ряд)."""
-    rows = []
+    rows.append([InlineKeyboardButton("— Знак зодиака —", callback_data="noop")])
     row = []
     for key, (ru, _, emoji) in ZODIAC_SIGNS.items():
-        row.append(KeyboardButton(f"{emoji} {ru}"))
+        row.append(InlineKeyboardButton(f"{emoji} {ru}", callback_data=f"sign:{key}"))
         if len(row) == 3:
             rows.append(row)
             row = []
     if row:
         rows.append(row)
-    return ReplyKeyboardMarkup(rows, resize_keyboard=True, one_time_keyboard=False)
+
+    rows.append([InlineKeyboardButton("— Гороскоп —", callback_data="noop")])
+    rows.append([
+        InlineKeyboardButton("🔮 Сегодня", callback_data="menu:today"),
+        InlineKeyboardButton("📅 Неделя", callback_data="menu:weekly"),
+        InlineKeyboardButton("🗓 Месяц", callback_data="menu:monthly"),
+    ])
+
+    rows.append([InlineKeyboardButton("— Астрология —", callback_data="noop")])
+    rows.append([InlineKeyboardButton("🌌 Натальная карта", callback_data="menu:natal_start")])
+    rows.append([
+        InlineKeyboardButton("🌙 Луна сегодня", callback_data="menu:moon"),
+        InlineKeyboardButton("🃏 Таро дня", callback_data="menu:tarot"),
+    ])
+    rows.append([
+        InlineKeyboardButton("👫 Совместимость", callback_data="menu:compat_start"),
+        InlineKeyboardButton("✨ Факт", callback_data="menu:fact"),
+    ])
+
+    rows.append([InlineKeyboardButton("— Рассылка —", callback_data="noop")])
+    rows.append([
+        InlineKeyboardButton("🔔 Подписаться", callback_data="menu:subscribe"),
+        InlineKeyboardButton("🔕 Отписаться", callback_data="menu:unsubscribe"),
+    ])
+
+    return InlineKeyboardMarkup(rows)
 
 
 def time_keyboard() -> InlineKeyboardMarkup:
     hours = [8, 9, 10, 12, 18, 21]
-    buttons = [
-        [InlineKeyboardButton(f"{h:02d}:00", callback_data=f"time:{h}")]
-        for h in hours
-    ]
+    buttons = [[InlineKeyboardButton(f"{h:02d}:00", callback_data=f"time:{h}")] for h in hours]
     return InlineKeyboardMarkup(buttons)
 
 
@@ -139,8 +121,27 @@ def admin_menu_keyboard() -> InlineKeyboardMarkup:
     buttons = [
         [InlineKeyboardButton("📊 Статистика", callback_data="admin:stats")],
         [InlineKeyboardButton("👥 Последние пользователи", callback_data="admin:recent")],
+        [InlineKeyboardButton("📈 Рост за 7 дней", callback_data="admin:growth")],
+        [InlineKeyboardButton("🚫 Забаненные", callback_data="admin:banned")],
+        [InlineKeyboardButton("📤 Экспорт в CSV", callback_data="admin:export")],
+        [InlineKeyboardButton("🛡 Список админов", callback_data="admin:admins")],
     ]
     return InlineKeyboardMarkup(buttons)
+
+
+def _menu_text(chat_id: int) -> str:
+    user = db.get_user(chat_id)
+    if user and user["zodiac_sign"]:
+        return f"✨ Ваш знак: {sign_ru_name(user['zodiac_sign'])}\n\nВыберите действие:"
+    return "🌌 Выберите знак зодиака и/или действие:"
+
+
+async def show_main_menu(chat_id: int, context: ContextTypes.DEFAULT_TYPE, query=None):
+    text = _menu_text(chat_id)
+    if query is not None:
+        await query.edit_message_text(text, reply_markup=main_menu_keyboard())
+    else:
+        await context.bot.send_message(chat_id, text, reply_markup=main_menu_keyboard())
 
 
 # ---------- Основные команды ----------
@@ -150,31 +151,26 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     username = update.effective_user.username if update.effective_user else None
     db.upsert_user(chat_id, username)
 
-    user = db.get_user(chat_id)
-    if user and user["zodiac_sign"]:
-        text = (
-            f"С возвращением! ✨\n\n"
-            f"Ваш знак зодиака: {sign_ru_name(user['zodiac_sign'])}\n"
-            f"Выберите действие:"
-        )
-        await update.message.reply_text(text, reply_markup=main_menu_keyboard())
-        await update.message.reply_text(
-            "Также можно выбрать знак кнопкой снизу 👇", reply_markup=signs_reply_keyboard()
-        )
-    else:
-        text = (
-            "Привет! 🌌 Я бот-астролог.\n\n"
-            "Умею: гороскоп на день/неделю/месяц, упрощённую натальную карту, "
-            "совместимость знаков, фазу Луны, карту Таро дня и ежедневную рассылку.\n\n"
-            "Выберите свой знак зодиака кнопкой снизу 👇"
-        )
-        await update.message.reply_text(text, reply_markup=signs_reply_keyboard())
+    # На случай, если у пользователя ещё осталась старая клавиатура снизу
+    # экрана из прошлой версии бота — убираем её явно.
+    await update.message.reply_text(
+        "Привет! 🌌 Я бот-астролог.\n\n"
+        "Гороскоп на день/неделю/месяц, упрощённая натальная карта, "
+        "совместимость знаков, фаза Луны, карта Таро дня и ежедневная рассылка — "
+        "всё в одном меню ниже.",
+        reply_markup=ReplyKeyboardRemove(),
+    )
+    await show_main_menu(chat_id, context)
+
+
+async def menu_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await show_main_menu(update.effective_chat.id, context)
 
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = (
         "📖 <b>Команды бота</b>\n\n"
-        "/start — главное меню\n"
+        "/start, /menu — единое меню со всеми функциями\n"
         "/horoscope — гороскоп на сегодня\n"
         "/weekly — гороскоп на неделю\n"
         "/monthly — гороскоп на месяц\n"
@@ -183,17 +179,21 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/moon — фаза Луны сегодня\n"
         "/tarot — карта Таро дня\n"
         "/fact — случайный факт об астрологии\n"
-        "/sign — сменить знак зодиака\n"
         "/subscribe — подписаться на ежедневную рассылку\n"
         "/unsubscribe — отписаться от рассылки\n"
+        "/myid — узнать свой Telegram ID\n"
         "/help — это сообщение"
     )
     await update.message.reply_text(text, parse_mode=ParseMode.HTML)
 
 
-async def choose_sign_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def myid_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
     await update.message.reply_text(
-        "Выберите свой знак зодиака кнопкой снизу 👇", reply_markup=signs_reply_keyboard()
+        f"Ваш Telegram ID: <code>{chat_id}</code>\n\n"
+        "Чтобы получить доступ к админ-команде /admin, добавьте этот ID "
+        "в переменную окружения ADMIN_IDS на хостинге.",
+        parse_mode=ParseMode.HTML,
     )
 
 
@@ -213,9 +213,7 @@ async def _send_period_horoscope(update: Update, context: ContextTypes.DEFAULT_T
     chat_id = update.effective_chat.id
     user = db.get_user(chat_id)
     if not user or not user["zodiac_sign"]:
-        await update.message.reply_text(
-            "Сначала выберите знак зодиака:", reply_markup=signs_keyboard()
-        )
+        await update.message.reply_text("Сначала выберите знак зодиака:", reply_markup=main_menu_keyboard())
         return
     await send_horoscope_text(chat_id, user["zodiac_sign"], context, period)
 
@@ -224,13 +222,10 @@ async def subscribe_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
     user = db.get_user(chat_id)
     if not user or not user["zodiac_sign"]:
-        await update.message.reply_text(
-            "Сначала выберите знак зодиака:", reply_markup=signs_keyboard()
-        )
+        await update.message.reply_text("Сначала выберите знак зодиака:", reply_markup=main_menu_keyboard())
         return
     await update.message.reply_text(
-        "В какое время присылать вам гороскоп каждый день?",
-        reply_markup=time_keyboard(),
+        "В какое время присылать вам гороскоп каждый день?", reply_markup=time_keyboard()
     )
 
 
@@ -263,13 +258,23 @@ async def compat_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
     user = db.get_user(chat_id)
     if not user or not user["zodiac_sign"]:
-        await update.message.reply_text(
-            "Сначала выберите свой знак зодиака:", reply_markup=signs_reply_keyboard()
-        )
+        await update.message.reply_text("Сначала выберите свой знак зодиака:", reply_markup=main_menu_keyboard())
         return
     await update.message.reply_text(
-        "С каким знаком проверить совместимость?", reply_markup=signs_keyboard(prefix="compat")
+        "С каким знаком проверить совместимость?", reply_markup=_compat_pick_keyboard()
     )
+
+
+def _compat_pick_keyboard() -> InlineKeyboardMarkup:
+    rows, row = [], []
+    for key, (ru, _, emoji) in ZODIAC_SIGNS.items():
+        row.append(InlineKeyboardButton(f"{emoji} {ru}", callback_data=f"compat:{key}"))
+        if len(row) == 3:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    return InlineKeyboardMarkup(rows)
 
 
 # ---------- Натальная карта (диалог) ----------
@@ -387,16 +392,6 @@ def _format_natal_reading(reading: dict) -> str:
     return "\n".join(lines)
 
 
-# ---------- Нажатие на кнопку знака зодиака (постоянная клавиатура) ----------
-
-async def sign_reply_button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    chat_id = update.effective_chat.id
-    sign_key = BUTTON_TEXT_TO_KEY[update.message.text]
-    db.upsert_user(chat_id, update.effective_user.username if update.effective_user else None)
-    db.set_zodiac_sign(chat_id, sign_key)
-    await send_horoscope_text(chat_id, sign_key, context, "daily")
-
-
 # ---------- Обработка нажатий на инлайн-кнопки ----------
 
 async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -405,25 +400,23 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = query.message.chat_id
     data = query.data
 
+    if data == "noop":
+        return
+
     if data.startswith("sign:"):
         sign_key = data.split(":", 1)[1]
         db.upsert_user(chat_id, query.from_user.username if query.from_user else None)
         db.set_zodiac_sign(chat_id, sign_key)
-        await query.edit_message_text(f"Отлично! Ваш знак — {sign_ru_name(sign_key)} ✅\n\nЧто дальше?")
-        await context.bot.send_message(chat_id, "Выберите действие:", reply_markup=main_menu_keyboard())
+        await show_main_menu(chat_id, context, query=query)
 
     elif data.startswith("compat:"):
         sign_b = data.split(":", 1)[1]
         user = db.get_user(chat_id)
         if not user or not user["zodiac_sign"]:
-            await context.bot.send_message(
-                chat_id, "Сначала выберите свой знак зодиака:", reply_markup=signs_reply_keyboard()
-            )
+            await context.bot.send_message(chat_id, "Сначала выберите свой знак зодиака:", reply_markup=main_menu_keyboard())
             return
         text = content.compatibility_text(user["zodiac_sign"], sign_b)
-        await query.edit_message_text(
-            f"{sign_ru_name(user['zodiac_sign'])} + {sign_ru_name(sign_b)}\n\n{text}"
-        )
+        await query.edit_message_text(f"{sign_ru_name(user['zodiac_sign'])} + {sign_ru_name(sign_b)}\n\n{text}")
 
     elif data == "menu:today":
         await _send_period_from_callback(chat_id, context, "daily")
@@ -453,17 +446,10 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data == "menu:compat_start":
         user = db.get_user(chat_id)
         if not user or not user["zodiac_sign"]:
-            await context.bot.send_message(
-                chat_id, "Сначала выберите свой знак зодиака:", reply_markup=signs_reply_keyboard()
-            )
+            await context.bot.send_message(chat_id, "Сначала выберите свой знак зодиака:", reply_markup=main_menu_keyboard())
             return
         await context.bot.send_message(
-            chat_id, "С каким знаком проверить совместимость?", reply_markup=signs_keyboard(prefix="compat")
-        )
-
-    elif data == "menu:change_sign":
-        await context.bot.send_message(
-            chat_id, "Выберите свой знак зодиака кнопкой снизу 👇", reply_markup=signs_reply_keyboard()
+            chat_id, "С каким знаком проверить совместимость?", reply_markup=_compat_pick_keyboard()
         )
 
     elif data == "menu:subscribe":
@@ -473,9 +459,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 chat_id, "В какое время присылать вам гороскоп каждый день?", reply_markup=time_keyboard()
             )
         else:
-            await context.bot.send_message(
-                chat_id, "Сначала выберите знак зодиака:", reply_markup=signs_keyboard()
-            )
+            await context.bot.send_message(chat_id, "Сначала выберите знак зодиака:", reply_markup=main_menu_keyboard())
 
     elif data == "menu:unsubscribe":
         db.set_subscription(chat_id, False)
@@ -495,15 +479,31 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if admin.is_admin(chat_id):
             await context.bot.send_message(chat_id, admin.recent_users_text(), parse_mode=ParseMode.HTML)
 
+    elif data == "admin:growth":
+        if admin.is_admin(chat_id):
+            await context.bot.send_message(chat_id, admin.growth_text(), parse_mode=ParseMode.HTML)
+
+    elif data == "admin:banned":
+        if admin.is_admin(chat_id):
+            await context.bot.send_message(chat_id, admin.banned_users_text(), parse_mode=ParseMode.HTML)
+
+    elif data == "admin:admins":
+        if admin.is_admin(chat_id):
+            await context.bot.send_message(chat_id, admin.admins_list_text(), parse_mode=ParseMode.HTML)
+
+    elif data == "admin:export":
+        if admin.is_admin(chat_id):
+            csv_bytes = admin.users_csv_bytes()
+            filename = f"users_{datetime.now().strftime('%Y%m%d_%H%M')}.csv"
+            await context.bot.send_document(chat_id, InputFile(csv_bytes, filename=filename))
+
 
 async def _send_period_from_callback(chat_id: int, context: ContextTypes.DEFAULT_TYPE, period: str):
     user = db.get_user(chat_id)
     if user and user["zodiac_sign"]:
         await send_horoscope_text(chat_id, user["zodiac_sign"], context, period)
     else:
-        await context.bot.send_message(
-            chat_id, "Сначала выберите знак зодиака:", reply_markup=signs_keyboard()
-        )
+        await context.bot.send_message(chat_id, "Сначала выберите знак зодиака:", reply_markup=main_menu_keyboard())
 
 
 # ---------- Отправка гороскопа ----------
@@ -537,6 +537,7 @@ async def check_subscriptions_job(context: ContextTypes.DEFAULT_TYPE):
 async def admin_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
     if not admin.is_admin(chat_id):
+        logger.info("Отказано в доступе к /admin: chat_id=%s не входит в ADMIN_IDS=%s", chat_id, admin.ADMIN_IDS)
         return  # тихо игнорируем — не выдаём наличие админки посторонним
     await update.message.reply_text("🛠 <b>Админ-панель</b>", parse_mode=ParseMode.HTML, reply_markup=admin_menu_keyboard())
 
@@ -544,6 +545,7 @@ async def admin_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def broadcast_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
     if not admin.is_admin(chat_id):
+        logger.info("Отказано в доступе к /broadcast: chat_id=%s не входит в ADMIN_IDS=%s", chat_id, admin.ADMIN_IDS)
         return
     text = " ".join(context.args) if context.args else None
     if not text:
@@ -560,6 +562,87 @@ async def broadcast_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"Рассылка завершена: доставлено {sent}, не удалось {failed}.")
 
 
+async def user_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    if not admin.is_admin(chat_id):
+        return
+    if not context.args:
+        await update.message.reply_text("Использование: /user <chat_id или @username>")
+        return
+    target = db.find_user(context.args[0])
+    if not target:
+        await update.message.reply_text("Пользователь не найден.")
+        return
+    await update.message.reply_text(admin.user_detail_text(target), parse_mode=ParseMode.HTML)
+
+
+async def ban_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    if not admin.is_admin(chat_id):
+        return
+    if not context.args:
+        await update.message.reply_text("Использование: /ban <chat_id или @username> [причина]")
+        return
+    target = db.find_user(context.args[0])
+    if not target:
+        await update.message.reply_text("Пользователь не найден.")
+        return
+    reason = " ".join(context.args[1:]) if len(context.args) > 1 else None
+    db.set_banned(target["chat_id"], True, reason)
+    await update.message.reply_text(f"🚫 Пользователь id{target['chat_id']} заблокирован.")
+
+
+async def unban_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    if not admin.is_admin(chat_id):
+        return
+    if not context.args:
+        await update.message.reply_text("Использование: /unban <chat_id или @username>")
+        return
+    target = db.find_user(context.args[0])
+    if not target:
+        await update.message.reply_text("Пользователь не найден.")
+        return
+    db.set_banned(target["chat_id"], False)
+    await update.message.reply_text(f"✅ Пользователь id{target['chat_id']} разблокирован.")
+
+
+async def admins_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    if not admin.is_admin(chat_id):
+        return
+    await update.message.reply_text(admin.admins_list_text(), parse_mode=ParseMode.HTML)
+
+
+async def broadcast_subscribed_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    if not admin.is_admin(chat_id):
+        return
+    text = " ".join(context.args) if context.args else None
+    if not text:
+        await update.message.reply_text("Использование: /broadcast_subscribed Текст сообщения")
+        return
+
+    sent, failed = 0, 0
+    for cid in db.get_subscribed_chat_ids():
+        try:
+            await context.bot.send_message(cid, f"📢 {text}")
+            sent += 1
+        except Exception:
+            failed += 1
+    await update.message.reply_text(
+        f"Рассылка подписчикам завершена: доставлено {sent}, не удалось {failed}."
+    )
+
+
+# ---------- Глобальная блокировка забаненных пользователей ----------
+
+async def ban_guard(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat = update.effective_chat
+    if chat is not None and db.is_banned(chat.id):
+        raise ApplicationHandlerStop()
+
+
 # ---------- Точка входа ----------
 
 def main():
@@ -570,6 +653,7 @@ def main():
         )
 
     db.init_db()
+    logger.info("ADMIN_IDS при старте: %s", admin.ADMIN_IDS or "(пусто — админка недоступна никому)")
 
     application = Application.builder().token(BOT_TOKEN).build()
 
@@ -587,9 +671,15 @@ def main():
     )
     application.add_handler(natal_conv)
 
+    # Страж бана — проверяется раньше всех остальных хендлеров (group=-1),
+    # чтобы забаненный пользователь не мог пройти дальше ни в одну команду.
+    application.add_handler(MessageHandler(filters.ALL, ban_guard), group=-1)
+    application.add_handler(CallbackQueryHandler(ban_guard), group=-1)
+
     application.add_handler(CommandHandler("start", start))
+    application.add_handler(CommandHandler("menu", menu_command))
     application.add_handler(CommandHandler("help", help_command))
-    application.add_handler(CommandHandler("sign", choose_sign_command))
+    application.add_handler(CommandHandler("myid", myid_command))
     application.add_handler(CommandHandler("horoscope", horoscope_command))
     application.add_handler(CommandHandler("weekly", weekly_command))
     application.add_handler(CommandHandler("monthly", monthly_command))
@@ -601,13 +691,13 @@ def main():
     application.add_handler(CommandHandler("unsubscribe", unsubscribe_command))
     application.add_handler(CommandHandler("admin", admin_command))
     application.add_handler(CommandHandler("broadcast", broadcast_command))
+    application.add_handler(CommandHandler("broadcast_subscribed", broadcast_subscribed_command))
+    application.add_handler(CommandHandler("user", user_command))
+    application.add_handler(CommandHandler("ban", ban_command))
+    application.add_handler(CommandHandler("unban", unban_command))
+    application.add_handler(CommandHandler("admins", admins_command))
 
     application.add_handler(CallbackQueryHandler(button_handler))
-
-    signs_pattern = "^(" + "|".join(re.escape(t) for t in BUTTON_TEXT_TO_KEY.keys()) + ")$"
-    application.add_handler(
-        MessageHandler(filters.TEXT & filters.Regex(signs_pattern), sign_reply_button_handler)
-    )
 
     # Проверяем подписки каждую минуту
     application.job_queue.run_repeating(check_subscriptions_job, interval=60, first=5)

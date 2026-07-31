@@ -22,6 +22,8 @@ _MIGRATION_COLUMNS = {
     "birth_lat": "REAL",
     "birth_lon": "REAL",
     "utc_offset": "REAL",
+    "banned": "INTEGER DEFAULT 0",
+    "ban_reason": "TEXT",
 }
 
 
@@ -152,6 +154,42 @@ def get_all_chat_ids():
         return [row["chat_id"] for row in rows]
 
 
+def get_subscribed_chat_ids():
+    with get_connection() as conn:
+        rows = conn.execute("SELECT chat_id FROM users WHERE subscribed = 1").fetchall()
+        return [row["chat_id"] for row in rows]
+
+
+def set_banned(chat_id: int, banned: bool, reason: str | None = None):
+    with get_connection() as conn:
+        conn.execute(
+            "UPDATE users SET banned = ?, ban_reason = ? WHERE chat_id = ?",
+            (1 if banned else 0, reason if banned else None, chat_id),
+        )
+
+
+def is_banned(chat_id: int) -> bool:
+    with get_connection() as conn:
+        row = conn.execute("SELECT banned FROM users WHERE chat_id = ?", (chat_id,)).fetchone()
+        return bool(row and row["banned"])
+
+
+def get_banned_users():
+    with get_connection() as conn:
+        return conn.execute("SELECT * FROM users WHERE banned = 1").fetchall()
+
+
+def find_user(query: str):
+    """Ищет пользователя по числовому chat_id или по @username (без учёта регистра)."""
+    query = query.strip().lstrip("@")
+    with get_connection() as conn:
+        if query.isdigit():
+            return conn.execute("SELECT * FROM users WHERE chat_id = ?", (int(query),)).fetchone()
+        return conn.execute(
+            "SELECT * FROM users WHERE LOWER(username) = LOWER(?)", (query,)
+        ).fetchone()
+
+
 # ---------- Запросы для админки ----------
 
 def count_total_users() -> int:
@@ -192,3 +230,27 @@ def get_recent_users(limit: int = 10):
         return conn.execute(
             "SELECT * FROM users ORDER BY created_at DESC LIMIT ?", (limit,)
         ).fetchall()
+
+
+def count_new_users_by_day(days: int = 7):
+    """Возвращает список (дата, количество новых пользователей) за последние
+    `days` дней, отсортированный по возрастанию даты. Пользователи без
+    created_at (заведённые до этого обновления бота) не учитываются."""
+    with get_connection() as conn:
+        rows = conn.execute(
+            """
+            SELECT substr(created_at, 1, 10) AS day, COUNT(*) AS c
+            FROM users
+            WHERE created_at IS NOT NULL
+            GROUP BY day
+            ORDER BY day DESC
+            LIMIT ?
+            """,
+            (days,),
+        ).fetchall()
+        return [(row["day"], row["c"]) for row in rows][::-1]
+
+
+def get_all_users_full():
+    with get_connection() as conn:
+        return conn.execute("SELECT * FROM users ORDER BY chat_id").fetchall()
